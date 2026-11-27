@@ -1,3 +1,7 @@
+{{- $chassisType := "desktop" -}}
+{{- if hasKey . "chassisType" -}}
+{{-   $chassisType = .chassisType -}}
+{{- end -}}
 general {
     lock_cmd = qs -c widget ipc call lock lock  # The lockscreen is Quickshell's; launching hyprlock too made two clients fight over ext-session-lock.
     before_sleep_cmd = qs -c widget ipc call lock lockImmediate  # Instant lock without screenshot freeze before sleep.
@@ -14,10 +18,15 @@ listener {
     on-timeout = hyprctl dispatch 'hl.dsp.dpms({ action = "off" })'      # Power down all displays.
     on-resume = hyprctl dispatch 'hl.dsp.dpms({ action = "on" })' && qs -c widget ipc call lock refresh  # Quickshell redraws the lock surfaces once outputs return.
 }
+{{- if eq $chassisType "laptop" }}
 
 # Listener 3: Transition from Modern Standby (screen off) to system suspend after 30 minutes.
 listener {
     timeout = 1800                              # 30 minutes (1800 seconds)
     on-timeout = systemctl suspend-then-hibernate  # Suspends to RAM, then hibernates per systemd-sleep policy.
 }
+{{- else }}
 
+# Auto-suspend disabled on desktop so Tailscale and remote access stay online while locked.
+# Manual suspend still works via before_sleep_cmd/after_sleep_cmd above.
+{{- end }}
