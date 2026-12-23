@@ -1,0 +1,18 @@
+#!/bin/bash
+{{ if eq .chezmoi.os "linux" -}}
+set -euo pipefail
+
+if command -v sudo >/dev/null 2>&1 && command -v visudo >/dev/null 2>&1; then
+    TMP_RULE=$(mktemp)
+    trap 'rm -f "$TMP_RULE"' EXIT
+    # Os argumentos precisam ser idênticos aos usados em sys-clean --routine.
+    cat > "$TMP_RULE" <<'RULE'
+{{ .chezmoi.username }} ALL=(root) NOPASSWD: /usr/bin/paccache -rk2, /usr/bin/paccache -ruk0, /usr/bin/journalctl --vacuum-time\=2weeks
+RULE
+
+    echo "==> [chezmoi] Instalando regra de sudo do sys-clean..."
+    visudo -cqf "$TMP_RULE"
+    sudo install -o root -g root -m 0440 "$TMP_RULE" /etc/sudoers.d/sys-clean ||
+        echo "Aviso: regra de sudo não instalada; o sys-clean.timer não limpará o cache do pacman nem os logs do sistema."
+fi
+{{ end -}}

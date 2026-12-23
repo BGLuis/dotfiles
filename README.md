@@ -117,12 +117,17 @@ O repositório inclui utilitários automáticos para manter o sistema limpo, rá
 ### 1. `sys-clean` — Diagnóstico e Limpeza Inteligente
 Disponível em `~/.local/bin/sys-clean` (ou via alias `clean` e `clean-scan`):
 * **`clean-scan` / `sys-clean --scan`**: Diagnostica o espaço ocupado por caches sem apagar nada.
-* **`sys-clean --system`**: Limpa cache do pacman (`paccache -rk2`), yay, logs do systemd e lixeira.
+* **`sys-clean --system`**: Limpa cache do pacman (`paccache -rk2`), cache AUR do yay, logs do systemd e lixeira.
 * **`sys-clean --dev`**: Limpa caches pesados de desenvolvimento (`~/.npm`, `~/.gradle`, `~/go/pkg/mod`, Cargo).
 * **`sys-clean --docker`**: Limpa build cache, imagens órfãs e volumes não utilizados.
 * **`sys-clean --ai-mcp`**: Limpa temporários antigos do Gemini (`~/.gemini/tmp`) e navegadores headless do Playwright/Puppeteer.
-* **`sys-clean --builds [pasta]`**: Varre e limpa diretórios de compilação descartáveis (`target/`, `build/`, `node_modules/`).
-* **`sys-clean --all`**: Executa todas as limpezas de sistema e ferramentas.
+* **`sys-clean --builds [pasta]`**: Varre diretórios de compilação em qualquer profundidade (`target/`, `build/`, `dist/`, `bin/`, `node_modules/`, `.next/`, `.cxx/`...) e pergunta quais apagar. Só lista o que o git ignora ou o que está ao lado de um manifesto de projeto (`Cargo.toml`, `package.json`...); pastas com arquivos versionados nunca aparecem.
+* **`sys-clean --stale-targets [pasta]`**: Remove `target/` de projetos Rust sem modificação há mais de 30 dias.
+* **`sys-clean --all`**: Executa `--system`, `--dev`, `--docker`, `--ai-mcp` e `--stale-targets` (não inclui `--builds`).
+
+As limpezas pedem confirmação; sem terminal interativo, são puladas. Combine com:
+* **`-n` / `--dry-run`**: Mostra o que seria removido, sem apagar nada.
+* **`-y` / `--yes`**: Confirma automaticamente.
 
 ### 2. `sys-update` — Atualizações Unificadas
 Disponível em `~/.local/bin/sys-update` (ou via alias `update` e `update-check`):
@@ -131,7 +136,7 @@ Disponível em `~/.local/bin/sys-update` (ou via alias `update` e `update-check`
 
 ### 3. Rotinas Automáticas (Systemd User Timers)
 No Linux, o chezmoi configura timers periódicos que rodam em segundo plano de forma silenciosa e segura:
-* **`sys-clean.timer`**: Executa a limpeza segura de caches toda segunda-feira às 12:00.
+* **`sys-clean.timer`**: Executa a limpeza segura de caches toda segunda-feira às 12:00, incluindo `target/` de projetos Rust parados há mais de 30 dias. Como roda sem terminal, o chezmoi instala `/etc/sudoers.d/sys-clean`, que libera sem senha apenas os três comandos exatos usados pela rotina (`paccache -rk2`, `paccache -ruk0` e `journalctl --vacuum-time=2weeks`).
 * **`sys-update-check.timer`**: Checa atualizações duas vezes na semana (seg/qui às 10:00) e envia notificação no desktop (`notify-send`) se houver pacotes novos.
 
 #### ⚙️ Gerenciamento dos Timers (Ativar, Desativar e Status)

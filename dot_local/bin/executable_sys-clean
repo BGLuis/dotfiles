@@ -32,6 +32,16 @@ log_err() { echo -e "  ${RED}✗${RESET} $*"; }
 ASSUME_YES=0
 DRY_RUN=0
 STALE_DAYS=30
+ERRORS=0
+
+# Recebe o valor de ERRORS no início da etapa: só há sucesso se nada falhou desde então.
+log_result() {
+    if [ "$ERRORS" -gt "$1" ]; then
+        log_warn "${2%.} (com falhas, veja acima)."
+    else
+        log_success "$2"
+    fi
+}
 
 get_size() {
     local target="$1"
@@ -61,9 +71,12 @@ confirm() {
 run() {
     if [ "$DRY_RUN" = 1 ]; then
         echo "  [dry-run] $*"
-    else
-        "$@"
+        return 0
     fi
+    "$@" && return 0
+    local rc=$?
+    ERRORS=$((ERRORS + 1))
+    return "$rc"
 }
 
 do_rm() {
@@ -73,17 +86,67 @@ do_rm() {
         if [ "$DRY_RUN" = 1 ]; then
             echo "  [dry-run] rm -rf $p ($(get_size "$p"))"
         else
-            rm -rf "$p" 2>/dev/null || true
+            rm -rf -- "$p" || ERRORS=$((ERRORS + 1))
         fi
     done
 }
 
+has_project_manifest() {
+    local f
+    for f in Cargo.toml package.json pubspec.yaml pom.xml build.gradle build.gradle.kts \
+        settings.gradle settings.gradle.kts CMakeLists.txt pyproject.toml setup.py; do
+        [ -f "$1/$f" ] && return 0
+    done
+    return 1
+}
+
+# A varredura entra em repositórios de terceiros, cuja config local pode mandar o git executar programas.
+safe_git() {
+    git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c safe.bareRepository=explicit "$@"
+}
+
+# O nome não basta: "build", "bin" e "dist" também são usados para código-fonte.
+is_build_artifact() {
+    local dir="$1" name="${1##*/}" parent top
+    parent=$(dirname "$dir")
+    [ -e "$dir/.git" ] && return 1
+
+    if top=$(safe_git -C "$parent" rev-parse --show-toplevel 2>/dev/null); then
+        # O comando flutter depende do .dart_tool do próprio SDK para funcionar.
+        [ -x "$top/bin/flutter" ] && return 1
+        [ -n "$(safe_git -C "$parent" ls-files -- "./$name" | head -n1)" ] && return 1
+        # Pai ignorado indica código de terceiros baixado (ex: sdk/), não um artefato.
+        if safe_git -C "$parent" check-ignore -q "./$name" 2>/dev/null &&
+            ! safe_git -C "$parent" check-ignore -q . 2>/dev/null; then
+            return 0
+        fi
+    fi
+
+    case "$name" in
+        dist|out|bin|obj) return 1 ;;
+    esac
+    has_project_manifest "$parent"
+}
+
 # Diretórios ocultos (.cache, .cargo, .rustup...) são podados, exceto os de build listados.
 find_build_dirs() {
-    local root="$1" depth="$2"
-    find "$root" -mindepth 1 -maxdepth "$depth" -type d \
-        \( \( -name target -o -name build -o -name node_modules -o -name .angular -o -name .dart_tool \) -print -prune \
-        -o -name '.*' -prune \) 2>/dev/null || true
+    local dir
+    while IFS= read -r dir; do
+        if is_build_artifact "$dir"; then
+            echo "$dir"
+            continue
+        fi
+        case "${dir##*/}" in
+            .*|node_modules) ;;
+            *) find_build_dirs "$dir" ;;
+        esac
+    done < <(find "$1" -mindepth 1 -type d \
+        \( -path "$HOME/go/pkg" -prune \
+        -o \( -name target -o -name build -o -name node_modules -o -name .angular -o -name .dart_tool \
+            -o -name dist -o -name out -o -name bin -o -name obj -o -name 'cmake-build-*' \
+            -o -name .next -o -name .nuxt -o -name .svelte-kit -o -name .turbo \
+            -o -name .gradle -o -name .cxx \) -print -prune \
+        -o \( -name '.*' -o -name venv \) -prune \) 2>/dev/null)
 }
 
 # ------------------------------------------------------------------------------
@@ -171,7 +234,7 @@ run_scan() {
         echo ""
         echo -e "${BOLD}[ Artefatos de Build em ${scan_dir} ]${RESET}"
         local build_targets found=0
-        build_targets=$(find_build_dirs "$scan_dir" 4)
+        build_targets=$(find_build_dirs "$scan_dir")
         if [ -n "$build_targets" ]; then
             while IFS= read -r dir; do
                 [ -d "$dir" ] || continue
@@ -210,6 +273,7 @@ run_scan() {
 # ------------------------------------------------------------------------------
 
 clean_system() {
+    local start=$ERRORS
     log_info "Limpando caches do sistema e gerenciadores de pacotes..."
     confirm "Limpar cache do pacman/yay, logs do systemd, miniaturas e lixeira?" || return 0
 
@@ -218,7 +282,7 @@ clean_system() {
         echo "  -> Executando paccache (mantendo 2 versões mais recentes)..."
         run sudo paccache -rk2 || log_warn "Aviso ao executar paccache -rk2"
         echo "  -> Removendo pacotes desinstalados do cache..."
-        run sudo paccache -ruk0 2>/dev/null || true
+        run sudo paccache -ruk0 || log_warn "Aviso ao executar paccache -ruk0"
     elif command -v pacman >/dev/null 2>&1; then
         echo "  -> Limpando cache do pacman (pacman -Sc)..."
         run sudo pacman -Sc --noconfirm || log_warn "Aviso no pacman -Sc"
@@ -227,14 +291,15 @@ clean_system() {
     # Yay cache
     if command -v yay >/dev/null 2>&1; then
         echo "  -> Limpando cache do Yay..."
-        run yay -Sc --noconfirm 2>/dev/null || true
+        # Sem --aur o yay também roda "pacman -Sc", que apaga as versões mantidas pelo paccache.
+        run yay -Sc --aur --noconfirm || log_warn "Aviso ao limpar o cache do Yay"
     fi
 
     # Journalctl logs
     if command -v journalctl >/dev/null 2>&1; then
         echo "  -> Reduzindo logs do systemd para 2 semanas..."
-        run sudo journalctl --vacuum-time=2weeks 2>/dev/null || true
-        run journalctl --user --vacuum-time=2weeks 2>/dev/null || true
+        run sudo journalctl --vacuum-time=2weeks || log_warn "Aviso ao reduzir os logs do systemd"
+        run journalctl --user --vacuum-time=2weeks
     fi
 
     # Lixeira e miniaturas
@@ -255,64 +320,71 @@ clean_system() {
                 local resp
                 read -r -p "  Deseja remover os pacotes órfãos agora? [s/N]: " resp
                 if [[ "$resp" =~ ^[sSyY]$ ]]; then
-                    sudo pacman -Rns "${orphans[@]}" || log_warn "Não foi possível remover alguns órfãos."
+                    run sudo pacman -Rns "${orphans[@]}" || log_warn "Não foi possível remover alguns órfãos."
                 fi
             fi
         fi
     fi
 
-    log_success "Limpeza de sistema concluída."
+    log_result "$start" "Limpeza de sistema concluída."
 }
 
 clean_dev() {
+    local start=$ERRORS step
     log_info "Limpando caches de linguagens e ferramentas de desenvolvimento..."
     confirm "Limpar caches de NPM, Gradle, Go, Cargo e Python (serão baixados de novo)?" || return 0
 
     # NPM
     if [ -d "$HOME/.npm/_cacache" ] || [ -d "$HOME/.npm/_npx" ]; then
         echo "  -> Limpando cache do NPM..."
+        step=$ERRORS
         do_rm "$HOME/.npm/_cacache" "$HOME/.npm/_npx"
         if command -v npm >/dev/null 2>&1; then
-            run npm cache clean --force 2>/dev/null || true
+            run npm cache clean --force
         fi
-        log_success "Cache do NPM liberado."
+        log_result "$step" "Cache do NPM liberado."
     fi
 
     # Gradle
     if [ -d "$HOME/.gradle/caches" ]; then
         echo "  -> Parando daemons do Gradle e limpando caches..."
+        step=$ERRORS
         if command -v gradle >/dev/null 2>&1; then
-            run gradle --stop 2>/dev/null || true
+            run gradle --stop
         fi
         do_rm "$HOME/.gradle/caches" "$HOME/.gradle/daemon"
-        log_success "Caches do Gradle liberados."
+        log_result "$step" "Caches do Gradle liberados."
     fi
 
     # Go
     if [ -d "$HOME/go/pkg/mod" ] && command -v go >/dev/null 2>&1; then
         echo "  -> Limpando cache de módulos Go..."
-        run go clean -modcache 2>/dev/null || true
-        log_success "Cache de módulos Go liberado."
+        step=$ERRORS
+        run go clean -modcache
+        log_result "$step" "Cache de módulos Go liberado."
     fi
 
     # Cargo
     if [ -d "$HOME/.cargo/registry/cache" ]; then
         echo "  -> Limpando arquivos .crate baixados pelo Cargo..."
+        step=$ERRORS
         do_rm "$HOME/.cargo/registry/cache"/*
-        log_success "Cache de crates do Cargo liberado."
+        log_result "$step" "Cache de crates do Cargo liberado."
     fi
 
     # Python uv / pip
     if [ -d "$HOME/.cache/uv" ] || [ -d "$HOME/.cache/pip" ]; then
         echo "  -> Limpando caches do Python (uv/pip)..."
+        step=$ERRORS
         do_rm "$HOME/.cache/uv" "$HOME/.cache/pip"
-        log_success "Caches Python liberados."
+        log_result "$step" "Caches Python liberados."
     fi
 
-    log_success "Limpeza de ferramentas dev concluída."
+    log_result "$start" "Limpeza de ferramentas dev concluída."
 }
 
 clean_docker() {
+    local start=$ERRORS
     log_info "Limpando Docker (build cache, imagens sem tag e volumes)..."
     if ! command -v docker >/dev/null 2>&1; then
         log_warn "Docker não está instalado."
@@ -340,18 +412,20 @@ clean_docker() {
         run timeout 30 docker volume prune -f || log_warn "Timeout ou erro ao limpar volumes"
     fi
 
-    log_success "Limpeza do Docker concluída."
+    log_result "$start" "Limpeza do Docker concluída."
 }
 
 clean_ai_mcp() {
+    local start=$ERRORS step
     log_info "Limpando caches de IA, MCP e navegadores headless..."
     confirm "Limpar ~/.gemini/tmp, navegadores headless e índice do Vicinae?" || return 0
 
     # Gemini temp files
     if [ -d "$HOME/.gemini/tmp" ]; then
         echo "  -> Limpando diretórios temporários em ~/.gemini/tmp..."
+        step=$ERRORS
         do_rm "$HOME/.gemini/tmp"/*
-        log_success "Temporários do Gemini liberados."
+        log_result "$step" "Temporários do Gemini liberados."
     fi
 
     # Playwright / Puppeteer / MCP browsers
@@ -376,10 +450,11 @@ clean_ai_mcp() {
         do_rm "$HOME/.cache/vicinae/file-indexer"
     fi
 
-    log_success "Caches de IA e navegadores headless liberados."
+    log_result "$start" "Caches de IA e navegadores headless liberados."
 }
 
 clean_builds() {
+    local start=$ERRORS
     local target_root="${1:-$HOME}"
     log_info "Buscando diretórios de build descartáveis em: $target_root"
 
@@ -391,7 +466,7 @@ clean_builds() {
     local found_dirs=()
     while IFS= read -r d; do
         [ -d "$d" ] && found_dirs+=("$d")
-    done < <(find_build_dirs "$target_root" 4)
+    done < <(find_build_dirs "$target_root")
 
     if [ ${#found_dirs[@]} -eq 0 ]; then
         log_success "Nenhum diretório de build encontrado em $target_root."
@@ -427,7 +502,7 @@ clean_builds() {
             echo "  Removendo $d..."
             do_rm "$d"
         done
-        log_success "Todos os diretórios de build listados foram removidos."
+        log_result "$start" "Todos os diretórios de build listados foram removidos."
     elif [ -n "$choice" ]; then
         for num in $choice; do
             if [[ "$num" =~ ^[0-9]+$ ]] && [ "$num" -ge 1 ] && [ "$num" -le "${#found_dirs[@]}" ]; then
@@ -436,7 +511,7 @@ clean_builds() {
                 do_rm "$sel"
             fi
         done
-        log_success "Diretórios selecionados foram removidos."
+        log_result "$start" "Diretórios selecionados foram removidos."
     else
         echo "Operação cancelada. Nenhum diretório foi modificado."
     fi
@@ -445,6 +520,7 @@ clean_builds() {
 # Só remove target/ de projetos Cargo (Cargo.toml ao lado) sem nenhum arquivo modificado
 # nos últimos N dias; o mtime do diretório não serve porque o cargo altera só arquivos internos.
 clean_stale_targets() {
+    local start=$ERRORS
     local root="${1:-$HOME}" days="${2:-$STALE_DAYS}"
     log_info "Buscando target/ de projetos Rust sem modificação há mais de $days dias em: $root"
 
@@ -459,7 +535,7 @@ clean_stale_targets() {
         if [ -z "$(find "$d" -type f -mtime "-$days" -print -quit 2>/dev/null)" ]; then
             stale+=("$d")
         fi
-    done < <(find_build_dirs "$root" 4 | grep '/target$' || true)
+    done < <(find_build_dirs "$root" | grep '/target$' || true)
 
     if [ ${#stale[@]} -eq 0 ]; then
         log_success "Nenhum target/ antigo encontrado."
@@ -472,7 +548,7 @@ clean_stale_targets() {
 
     confirm "Remover ${#stale[@]} diretórios target/ listados (recompiláveis)?" || return 0
     do_rm "${stale[@]}"
-    log_success "target/ antigos removidos."
+    log_result "$start" "target/ antigos removidos."
 }
 
 # ------------------------------------------------------------------------------
@@ -480,49 +556,54 @@ clean_stale_targets() {
 # ------------------------------------------------------------------------------
 # Sem TTY o sudo precisa de NOPASSWD; a falha é registrada no journal em vez de engolida.
 run_routine() {
+    local start=$ERRORS
     log_info "[$(date '+%Y-%m-%d %H:%M:%S')] Iniciando rotina de manutenção periódica (sys-clean)..."
 
     # 1. Pacman seguro
     if command -v paccache >/dev/null 2>&1; then
-        sudo -n paccache -rk2 || log_warn "paccache -rk2 falhou (sudo sem senha configurado?)"
-        sudo -n paccache -ruk0 || log_warn "paccache -ruk0 falhou (sudo sem senha configurado?)"
+        run sudo -n paccache -rk2 || log_warn "paccache -rk2 falhou (sudo sem senha configurado?)"
+        run sudo -n paccache -ruk0 || log_warn "paccache -ruk0 falhou (sudo sem senha configurado?)"
     elif command -v pacman >/dev/null 2>&1; then
         log_warn "paccache ausente: instale pacman-contrib para limpar o cache do pacman."
     fi
 
     # 2. Systemd journals
     if command -v journalctl >/dev/null 2>&1; then
-        sudo -n journalctl --vacuum-time=2weeks || log_warn "journalctl --vacuum falhou (sudo sem senha configurado?)"
-        journalctl --user --vacuum-time=2weeks 2>/dev/null || true
+        run sudo -n journalctl --vacuum-time=2weeks || log_warn "journalctl --vacuum falhou (sudo sem senha configurado?)"
+        run journalctl --user --vacuum-time=2weeks
     fi
 
     # 3. Miniaturas velhas (> 14 dias)
-    find "$HOME/.cache/thumbnails" -type f -mtime +14 -delete 2>/dev/null || true
+    if [ -d "$HOME/.cache/thumbnails" ]; then
+        run find "$HOME/.cache/thumbnails" -type f -mtime +14 -delete
+    fi
 
     # 4. Gemini tmp velhos (> 7 dias)
-    find "$HOME/.gemini/tmp" -mindepth 1 -maxdepth 1 -mtime +7 -exec rm -rf {} + 2>/dev/null || true
+    if [ -d "$HOME/.gemini/tmp" ]; then
+        run find "$HOME/.gemini/tmp" -mindepth 1 -maxdepth 1 -mtime +7 -exec rm -rf {} +
+    fi
 
     # 5. Gradle daemons zumbis
     if [ -d "$HOME/.gradle/daemon" ]; then
-        find "$HOME/.gradle/daemon" -type f -mtime +14 -delete 2>/dev/null || true
+        run find "$HOME/.gradle/daemon" -type f -mtime +14 -delete
     fi
 
     # 6. NPM temporary npx downloads (> 7 dias)
     if [ -d "$HOME/.npm/_npx" ]; then
-        find "$HOME/.npm/_npx" -mindepth 1 -maxdepth 1 -mtime +7 -exec rm -rf {} + 2>/dev/null || true
+        run find "$HOME/.npm/_npx" -mindepth 1 -maxdepth 1 -mtime +7 -exec rm -rf {} +
     fi
 
     # 7. Docker builder e dangling images (se estiver rodando)
     if command -v docker >/dev/null 2>&1 && timeout 3 docker info >/dev/null 2>&1; then
-        timeout 60 docker builder prune -f 2>/dev/null || true
-        timeout 60 docker image prune -f 2>/dev/null || true
+        run timeout 60 docker builder prune -f || log_warn "Timeout ou erro ao limpar build cache"
+        run timeout 60 docker image prune -f || log_warn "Timeout ou erro ao limpar imagens"
     fi
 
     # 8. target/ de projetos Rust parados
     ASSUME_YES=1
     clean_stale_targets "$HOME" "$STALE_DAYS"
 
-    log_success "[$(date '+%Y-%m-%d %H:%M:%S')] Rotina de manutenção concluída com sucesso."
+    log_result "$start" "[$(date '+%Y-%m-%d %H:%M:%S')] Rotina de manutenção concluída."
 }
 
 # ------------------------------------------------------------------------------
@@ -542,7 +623,8 @@ Opções:
   --dev                Limpa caches de ferramentas (NPM, Gradle, Go, Cargo, Python).
   --docker             Limpa Docker builder cache, imagens órfãs e volumes.
   --ai-mcp             Limpa temporários do Gemini (~/.gemini/tmp) e navegadores headless.
-  --builds [DIR]       Varre diretórios de build (target/, build/, node_modules/) e pergunta o que apagar.
+  --builds [DIR]       Varre diretórios de build em qualquer profundidade (target/, build/, dist/,
+                       node_modules/, .next/...) e pergunta o que apagar.
   --stale-targets [DIR]
                        Remove target/ de projetos Rust sem modificação há mais de ${STALE_DAYS} dias (padrão: ~).
   --all                Executa --system, --dev, --docker, --ai-mcp e --stale-targets.
