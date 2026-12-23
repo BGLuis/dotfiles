@@ -102,7 +102,9 @@ has_project_manifest() {
 
 # A varredura entra em repositórios de terceiros, cuja config local pode mandar o git executar programas.
 safe_git() {
-    git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c safe.bareRepository=explicit "$@"
+    GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL='' GIT_TERMINAL_PROMPT=0 \
+        git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c safe.bareRepository=explicit \
+        -c advice.sparseIndexExpanded=false "$@"
 }
 
 # O nome não basta: "build", "bin" e "dist" também são usados para código-fonte.
@@ -114,7 +116,8 @@ is_build_artifact() {
     if top=$(safe_git -C "$parent" rev-parse --show-toplevel 2>/dev/null); then
         # O comando flutter depende do .dart_tool do próprio SDK para funcionar.
         [ -x "$top/bin/flutter" ] && return 1
-        [ -n "$(safe_git -C "$parent" ls-files -- "./$name" | head -n1)" ] && return 1
+        # Erro também conta (2>&1): o ls-files pode sair com 0 sem conseguir ler o índice inteiro.
+        [ -n "$(safe_git -C "$parent" ls-files -- "./$name" 2>&1 | head -n1)" ] && return 1
         # Pai ignorado indica código de terceiros baixado (ex: sdk/), não um artefato.
         if safe_git -C "$parent" check-ignore -q "./$name" 2>/dev/null &&
             ! safe_git -C "$parent" check-ignore -q . 2>/dev/null; then
